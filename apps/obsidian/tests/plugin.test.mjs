@@ -83,7 +83,7 @@ test('registers the .bedrock view, commands and settings, and writes nothing int
   const { plugin, written } = await loaded();
   assert.deepEqual(Object.keys(plugin.views), ['bedrock-note']);
   assert.deepEqual(plugin.extensions, { bedrock: 'bedrock-note' });
-  assert.deepEqual(plugin.commands.map((c) => c.id), ['new-note', 'new-linked-note', 'report-problem', 'reindex', 'graph-filter']);
+  assert.deepEqual(plugin.commands.map((c) => c.id), ['new-note', 'new-linked-note', 'report-problem', 'record-pen-trace', 'reindex', 'graph-filter']);
   assert.equal(plugin.settingTabs.length, 1);
   assert.deepEqual([...written.keys()], [], 'the canvas is not unpacked: Obsidian would not let the view load it');
   for (const name of ['app', 'welcome']) assert.match(plugin.webApp.bundle.pages[name], /<!--bedrock:module-->/, `the ${name} page is carried in main.js`);
@@ -95,7 +95,7 @@ test('on a desktop computer notes are view only, and new notes are still made; t
   try { env = await loaded(); } finally { fake.Platform.isDesktopApp = false; }
   const { plugin, app, vault } = env;
   assert.equal(plugin.viewOnly, true);
-  assert.deepEqual(plugin.commands.map((c) => c.id), ['new-note', 'new-linked-note', 'report-problem', 'reindex', 'graph-filter'], 'new notes are made on a computer too');
+  assert.deepEqual(plugin.commands.map((c) => c.id), ['new-note', 'new-linked-note', 'report-problem', 'record-pen-trace', 'reindex', 'graph-filter'], 'new notes are made on a computer too');
   assert.deepEqual(plugin.ribbons.map((r) => r.title), ['New Bedrock note']);
   // "New Bedrock note" on a folder, "New handwritten note linking here" on a note.
   await vault.create('Lecture 3.md', '# Lecture 3');
@@ -128,7 +128,7 @@ test('on a desktop computer notes are view only, and new notes are still made; t
 
   const ipad = await loaded();
   assert.equal(ipad.plugin.viewOnly, false);
-  assert.deepEqual(ipad.plugin.commands.map((c) => c.id), ['new-note', 'new-linked-note', 'report-problem', 'reindex', 'graph-filter']);
+  assert.deepEqual(ipad.plugin.commands.map((c) => c.id), ['new-note', 'new-linked-note', 'report-problem', 'record-pen-trace', 'reindex', 'graph-filter']);
 });
 
 test('soon after Obsidian starts, the WebAssembly is compiled once, ready for the first note', async () => {
@@ -600,4 +600,120 @@ test('right-clicking (or holding) one note, several selected notes or a folder o
   await plugin.editNotes([b], { paper: 'dots' });
   assert.deepEqual(changes.at(-1)[1], { tags: [], paper: 'dots' });
   assert.match(fake.Notice.shown.at(-1), /Paper set to dots: 1 note changed/);
+});
+
+/** localStorage as Obsidian's window has it (the canvas shares it). */
+class MemoryStorage {
+  constructor() { this.map = new Map(); }
+  getItem(k) { return this.map.has(k) ? this.map.get(k) : null; }
+  setItem(k, v) { this.map.set(k, String(v)); }
+}
+
+/** A note's view, loaded, with its canvas ready; `sent` is what it was told. */
+async function readyView(plugin, app, vault, name = 'Forces.bedrock') {
+  const note = await vault.createBinary(name, new ArrayBuffer(0));
+  Object.setPrototypeOf(note, fake.TFile.prototype);
+  const view = plugin.views['bedrock-note'](new fake.WorkspaceLeaf());
+  const frame = { remove() {}, getBoundingClientRect: () => ({ top: 0, bottom: 800, left: 0, right: 600 }), ownerDocument: { defaultView: { innerHeight: 800, addEventListener() {}, removeEventListener() {} } }, contentWindow: null };
+  view.app = app;
+  view.contentEl = { createEl: () => frame };
+  await view.onLoadFile(note);
+  const sent = [];
+  view.bridge = { send: async (event, args) => { sent.push([event, args]); return event === 'trace' ? { recording: sent.filter(([e]) => e === 'trace').length % 2 === 1 } : null; }, close() {} };
+  await view.session.handlers.ready({});
+  return { view, sent };
+}
+
+test("the canvas's settings are in the settings tab, under Writing, Handwriting and Debug, and reach the open notes at once", async () => {
+  const { plugin, app, vault } = await loaded();
+  const storage = new MemoryStorage();
+  plugin.canvasSettings.storage = () => storage;
+  const tab = plugin.settingTabs[0];
+  tab.display();
+  const names = tab.containerEl.settings.map((x) => (x.heading ? `# ${x.name}` : x.name));
+  const from = names.indexOf('# Writing');
+  assert.ok(from > 0, 'after the plugin settings');
+  assert.deepEqual(names.slice(from), [
+    '# Writing', 'Pen pressure', 'Pressure curve', 'Steady hand', 'Line smoothing', 'Draw with finger',
+    'Scribble over ink to erase it', 'Show the tool under a hovering Pencil', 'Show minimap',
+    '# Handwriting', 'Recognise handwriting', 'Reading', 'Check spelling', 'Mirror the handwriting of my notes, to improve recognition',
+    '# Debug', 'Show latency', 'Show and correct what the recogniser reads', 'Send performance reports automatically', 'Record a pen trace',
+  ]);
+  const setting = (name) => tab.containerEl.settings.find((x) => x.name === name);
+  assert.deepEqual([setting('Pen pressure').control.kind, setting('Pen pressure').control.min, setting('Pen pressure').control.max, setting('Pen pressure').control.value], ['slider', -100, 100, 0]);
+  assert.match(setting('Pen pressure').desc, /Now: Normal/);
+  assert.equal(setting('Show minimap').control.value, true, 'the defaults, with nothing saved');
+  assert.equal(setting('Show latency').control.value, false);
+  assert.deepEqual(setting('Reading').control.options, { both: 'Live, then careful', live: 'Live only (fast model)', careful: 'Careful only (larger model, after a pause)' });
+
+  // A change is saved where the canvas keeps it, and sent to each open note.
+  const a = await readyView(plugin, app, vault, 'A.bedrock');
+  const b = await readyView(plugin, app, vault, 'B.bedrock');
+  await setting('Show minimap').control.change(false);
+  await setting('Steady hand').control.change(30);
+  await setting('Reading').control.change('careful');
+  await setting('Pen pressure').control.change(50);
+  assert.match(setting('Pen pressure').desc, /Now: Soft/);
+  const told = [{ showMinimap: false }, { smoothing: 30 }, { recognizeMode: 'careful' }, { pressure: 50, pressureCurve: null }];
+  assert.deepEqual(a.sent.filter(([e]) => e === 'settings').map(([, p]) => p), told);
+  assert.deepEqual(b.sent.filter(([e]) => e === 'settings').map(([, p]) => p), told);
+  const stored = JSON.parse(storage.getItem('bedrock.settings.v1'));
+  assert.deepEqual([stored.showMinimap, stored.smoothing, stored.recognizeMode, stored.pressure], [false, 30, 'careful', 50]);
+  // Shown again, the settings show what was chosen.
+  tab.display();
+  assert.equal(setting('Show minimap').control.value, false);
+  assert.equal(setting('Steady hand').control.value, 30);
+  // A closed note is told nothing more.
+  await a.view.onUnloadFile();
+  await setting('Show latency').control.change(true);
+  assert.equal(a.sent.filter(([e, p]) => e === 'settings' && p.showLatency).length, 0);
+  assert.deepEqual(b.sent.at(-1), ['settings', { showLatency: true }]);
+
+  // The recogniser's view: shown in the open notes and the ones opened after.
+  await setting('Show and correct what the recogniser reads').control.change(true);
+  assert.deepEqual(b.sent.at(-1), ['settings', { showRecognizer: true }]);
+  const c = await readyView(plugin, app, vault, 'C.bedrock');
+  assert.deepEqual(c.sent.filter(([e]) => e === 'settings'), [['settings', { showRecognizer: true }]]);
+});
+
+test('mirroring and automatic performance reports in the settings ask for consent first; the toggle follows the answer', async () => {
+  const { plugin } = await loaded();
+  const storage = new MemoryStorage();
+  plugin.canvasSettings.storage = () => storage;
+  const asked = [];
+  let answer = false;
+  plugin.canvasSettings.confirm = async (text) => { asked.push(text); return answer; };
+  const tab = plugin.settingTabs[0];
+  tab.display();
+  const perf = tab.containerEl.settings.find((x) => x.name === 'Send performance reports automatically');
+  assert.equal(perf.control.value, false);
+  await perf.control.change(true);
+  assert.match(asked.at(-1), /^Send performance reports automatically\?/);
+  assert.equal(perf.control.value, false, 'turned back off when not agreed');
+  answer = true;
+  await perf.control.change(true);
+  assert.equal(JSON.parse(storage.getItem('bedrock.perf.v1')).auto, true);
+  // While Bedrock is invite-only, mirroring is part of using it: the
+  // setting says so and is not switched here ("Stop saving" on the Train
+  // page stops it). How it asks otherwise is in unit.test.mjs.
+  const mirror = tab.containerEl.settings.find((x) => x.name === 'Mirror the handwriting of my notes, to improve recognition');
+  assert.equal(mirror.control.disabled, true);
+  assert.match(mirror.desc, /invite-only/);
+  asked.length = 0;
+  await mirror.control.change(true);
+  assert.equal(mirror.control.value, false);
+  assert.equal(asked.length, 0);
+});
+
+test('a pen trace is started and stopped in the open note from the command palette', async () => {
+  const { plugin, app, vault } = await loaded();
+  const cmd = plugin.commands.find((c) => c.id === 'record-pen-trace');
+  assert.ok(cmd);
+  assert.equal(cmd.checkCallback(true), false, 'no note open');
+  const { view, sent } = await readyView(plugin, app, vault);
+  app.workspace.getActiveViewOfType = () => view;
+  assert.equal(cmd.checkCallback(true), true);
+  assert.equal(await plugin.recordTrace(), true, 'recording');
+  assert.equal(await plugin.recordTrace(), false, 'stopped and saved');
+  assert.deepEqual(sent.filter(([e]) => e === 'trace').length, 2);
 });

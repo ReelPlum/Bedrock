@@ -143,7 +143,7 @@ every careful pass), and every word is read by the same models as before.
 
 #### Scenario: The recogniser view
 - **GIVEN** written words
-- **WHEN** the recogniser view is opened from the menu
+- **WHEN** the recogniser view is opened from the menu (in Obsidian from the plugin's settings tab, under Debug; see `toolbar-and-settings`)
 - **THEN** each word is shown as the recogniser sees it with what it read or why not, and it closes from its button
 <!-- test-js: apps/web/tests/app.test.mjs :: the recogniser view shows each word as the recogniser sees it, with what it read or why not -->
 

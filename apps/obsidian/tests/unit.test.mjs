@@ -1312,3 +1312,113 @@ test('bulk edit: each note is changed one at a time, saved first if open, indexe
   const none = await job.run(files, { paper: 'music' });
   assert.deepEqual(none.changed.concat(none.unchanged, none.failed), [], 'an unknown paper changes nothing');
 });
+
+// ----- the canvas's settings in the settings tab (canvas-settings.js) --------
+
+/** localStorage as a browser has it. */
+class MemoryStorage {
+  constructor(init = {}) { this.map = new Map(Object.entries(init)); }
+  getItem(k) { return this.map.has(k) ? this.map.get(k) : null; }
+  setItem(k, v) { this.map.set(k, String(v)); }
+  removeItem(k) { this.map.delete(k); }
+}
+
+test('canvas settings saved before they moved to the settings tab are read the same, and a change keeps every other setting', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { CanvasSettings, pressureLabel } = await import('../src/canvas-settings.js');
+  const { SETTINGS_KEY } = await import('../../web/src/canvas-settings.js');
+  // Written by the canvas menu before this change; never regenerated.
+  const before = await readFile(new URL('./fixtures/canvas-settings-before-plugin-settings.json', import.meta.url), 'utf8');
+  const storage = new MemoryStorage({ [SETTINGS_KEY]: before.trim() });
+  const sent = [];
+  const cs = new CanvasSettings({ storage: () => storage, send: (p) => sent.push(p) });
+  assert.deepEqual(cs.get(), {
+    pressure: 35, pressureCurve: [[0.3, 0.45], [0.7, 0.85]], smoothing: 40, smoother: 'classic', fingerDraw: true,
+    recognize: true, recognizeMode: 'careful', scribbleErase: false, spelling: false, hoverPreview: false, showMinimap: false, showLatency: true,
+  });
+  assert.equal(pressureLabel(cs.get()), 'Custom');
+  cs.set({ showMinimap: true, smoothing: 250, brush: 'marker' });
+  assert.deepEqual(sent, [{ showMinimap: true, smoothing: 100 }], 'only canvas settings, made valid, are written and sent');
+  const after = JSON.parse(storage.getItem(SETTINGS_KEY));
+  assert.deepEqual(after, { ...JSON.parse(before), showMinimap: true, smoothing: 100 }, 'everything else is kept as it was');
+  // The slider makes a one-point curve again; reset goes back to normal.
+  cs.setPressure(-40);
+  assert.deepEqual([cs.get().pressure, cs.get().pressureCurve, pressureLabel(cs.get())], [-40, null, 'Firm']);
+  assert.deepEqual(cs.curvePoints(), [[0.5, 0.5 - 0.3 * 0.4]]);
+  cs.resetCurve();
+  assert.deepEqual([cs.get().pressure, cs.curvePoints(), pressureLabel(cs.get())], [0, [], 'Normal']);
+  // Nothing stored (a new device) or something broken: the defaults.
+  const empty = new CanvasSettings({ storage: () => new MemoryStorage({ [SETTINGS_KEY]: '{not json' }) });
+  assert.deepEqual(empty.get(), {
+    pressure: 0, pressureCurve: null, smoothing: 0, smoother: 'modeler', fingerDraw: false,
+    recognize: true, recognizeMode: 'both', scribbleErase: true, spelling: true, hoverPreview: true, showMinimap: true, showLatency: false,
+  });
+});
+
+test('the pressure curve drawn in the settings is the curve the engine draws with', async () => {
+  const { curveSamples, softnessPoints } = await import('../../web/src/canvas-settings.js');
+  const lin = curveSamples([], 5);
+  assert.deepEqual(lin, [0, 0.25, 0.5, 0.75, 1], 'no points: straight');
+  // Monotone and through its points, never overshooting.
+  const ys = curveSamples([[0.3, 0.7], [0.6, 0.72]], 101);
+  for (let i = 1; i < ys.length; i++) assert.ok(ys[i] >= ys[i - 1] - 1e-9);
+  assert.ok(Math.abs(ys[30] - 0.7) < 1e-6 && Math.abs(ys[60] - 0.72) < 1e-6);
+  assert.ok(ys.every((y) => y >= 0 && y <= 1));
+  assert.deepEqual(softnessPoints(0), []);
+  assert.deepEqual(softnessPoints(100), [[0.5, 0.8]]);
+});
+
+test('mirroring notes and automatic performance reports are switched on in the settings only after consent', async () => {
+  const { CanvasSettings } = await import('../src/canvas-settings.js');
+  const collect = await import('../../web/src/collect.js');
+  const { PERF_KEY } = await import('../../web/src/perf.js');
+  const storage = new MemoryStorage();
+  const sent = [];
+  const notices = [];
+  let answer = false;
+  const asked = [];
+  const cs = new CanvasSettings({ storage: () => storage, send: (p) => sent.push(p), notice: (t) => notices.push(t), confirm: async (t) => { asked.push(t); return answer; } });
+  // Reports: asked first; no means off.
+  assert.equal(cs.autoPerf(), false);
+  assert.equal(await cs.setAutoPerf(true), false);
+  assert.match(asked.at(-1), /^Send performance reports automatically\?/);
+  assert.equal(cs.autoPerf(), false);
+  answer = true;
+  assert.equal(await cs.setAutoPerf(true), true);
+  assert.equal(JSON.parse(storage.getItem(PERF_KEY)).auto, true, 'kept where the canvas reads it');
+  assert.equal(await cs.setAutoPerf(false), false);
+  assert.equal(cs.autoPerf(), false);
+  // Mirroring: needs saving set up on the Train page first. (A page served
+  // from this computer, with the launch gate switched off, as in tests of
+  // the canvas.)
+  globalThis.origin = 'http://127.0.0.1:8787';
+  globalThis.bedrockNoLaunchGate = true;
+  collect.saveState({ api: 'http://localhost:8787' }, storage);
+  asked.length = 0;
+  assert.equal(await cs.setMirroring(true), false);
+  assert.equal(asked.length, 0, 'not asked before saving is set up');
+  assert.match(notices.at(-1), /Train page first/);
+  collect.saveState({ consent: collect.CONSENT_VERSION, code: 'invite', contributor: '00000000-0000-4000-8000-000000000000' }, storage);
+  answer = false;
+  assert.equal(await cs.setMirroring(true), false);
+  assert.match(asked.at(-1), /^Mirror your notes/);
+  assert.equal(cs.mirroring(), false);
+  answer = true;
+  sent.length = 0;
+  assert.equal(await cs.setMirroring(true), true);
+  assert.equal(cs.mirroring(), true);
+  assert.deepEqual(sent, [{ mirror: true }], 'the open notes start mirroring');
+  assert.equal(await cs.setMirroring(false), false);
+  assert.equal(cs.mirroring(), false);
+  // While the launch gate is on, mirroring is part of using Bedrock: it is
+  // stopped on the Train page, never switched here.
+  delete globalThis.bedrockNoLaunchGate;
+  assert.equal(cs.mirrorLocked(), collect.LAUNCH_GATE);
+  if (collect.LAUNCH_GATE) {
+    collect.setMirroring(true, storage);
+    asked.length = 0;
+    assert.equal(await cs.setMirroring(false), true, 'still on');
+    assert.equal(asked.length, 0);
+  }
+  delete globalThis.origin;
+});

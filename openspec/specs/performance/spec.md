@@ -116,7 +116,7 @@ as `writing`.
 ### Requirement: Automatic performance reports SHALL be off until the person agrees, and bounded
 
 #### Scenario: Opt in
-- **GIVEN** the menu setting "Send performance reports automatically"
+- **GIVEN** the setting "Send performance reports automatically" (in the menu of the web app; in Obsidian in the plugin's settings tab, under Debug, see `toolbar-and-settings`)
 - **WHEN** the person ticks it
 - **THEN** a confirmation says what is sent and that it is at most 3 a day; saying no keeps it off; once on, a minute after a slow moment a report with `sent: "auto"`, slow entries since it was switched on and no comment is sent, nothing twice, at most 3 a day, with no slow notice; switching it off stops it
 <!-- test-js: apps/web/tests/perf.test.mjs :: automatic performance reports are off until agreed, send slow entries only, at most 3 a day -->

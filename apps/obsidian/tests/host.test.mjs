@@ -1487,3 +1487,105 @@ test('tags are added to many notes at once from the file menu, with tags in use 
   assert.deepEqual(errors, []);
   await ctx.close();
 });
+
+test("in Obsidian the canvas menu leaves its settings to the plugin's settings tab, whose changes reach the open note at once and stay", async () => {
+  const { page, ctx, errors } = await openHost();
+  // Saved by the canvas menu before the settings moved: still used.
+  await page.evaluate(async () => localStorage.setItem('bedrock.settings.v1', await (await fetch('/obsidian/tests/fixtures/canvas-settings-before-plugin-settings.json')).text()));
+  let frame = await openFile(page, 'Physics.bedrock');
+  const menu = await frame.evaluate(() => {
+    document.getElementById('btn-menu').click();
+    const shown = (sel) => { const el = document.querySelector(sel); return !!el && getComputedStyle(el).display !== 'none' && !el.closest('[hidden]'); };
+    const moved = ['pressure', 'smoothing', 'smoother', 'finger-draw', 'recognize', 'recognize-mode', 'scribble-erase', 'spelling', 'show-recognizer', 'mirror-notes', 'hover-preview', 'show-minimap', 'show-latency', 'auto-perf'];
+    return {
+      moved: moved.filter((id) => shown(`.row:has(#${id})`)),
+      trace: shown('#record-trace'),
+      kept: ['.row:has(#paper)', '.row:has(#dock)', '[data-action="reset-layout"]', '[data-action="fit"]', '[data-action="report"]'].filter((s) => !shown(s)),
+      fromBefore: { ...Object.fromEntries(['fingerDraw', 'showLatency', 'recognizeMode', 'spelling', 'pressure', 'smoothing', 'smoother'].map((k) => [k, bedrock.settings[k]])), curve: Array.from(bedrock.canvas.pressure_points()).map((v) => Math.round(v * 100) / 100), hud: !document.getElementById('hud').hidden },
+    };
+  });
+  assert.deepEqual(menu.moved, [], 'none of the moved settings is in the menu');
+  assert.equal(menu.trace, false);
+  assert.deepEqual(menu.kept, [], 'paper, toolbar, reset, show all ink and report stay');
+  assert.deepEqual(menu.fromBefore, { fingerDraw: true, showLatency: true, recognizeMode: 'careful', spelling: false, pressure: 35, smoothing: 40, smoother: 'classic', curve: [0.3, 0.45, 0.7, 0.85], hud: true });
+
+  // The settings tab (canvas-settings.js in Obsidian's window) changes them.
+  await page.evaluate(async () => {
+    const { CanvasSettings } = await import('/obsidian/src/canvas-settings.js');
+    window.cs = new CanvasSettings({ send: (p) => host.bridge.send('settings', p) });
+  });
+  const applied = async (fn) => { await page.evaluate(fn); await new Promise((r) => setTimeout(r, 150)); };
+  await applied(() => { cs.set({ showLatency: false, showMinimap: true, fingerDraw: false, recognizeMode: 'live', smoothing: 70, smoother: 'modeler' }); });
+  const now = await frame.evaluate(() => ({
+    hud: !document.getElementById('hud').hidden, minimap: bedrock.minimap.visible, mode: bedrock.handwriting.mode,
+    settings: [bedrock.settings.fingerDraw, bedrock.settings.smoothing, bedrock.settings.smoother],
+  }));
+  assert.deepEqual(now, { hud: false, minimap: true, mode: 'live', settings: [false, 70, 'modeler'] });
+  await applied(() => { cs.setCurve([[0.4, 0.7]]); });
+  assert.deepEqual(await frame.evaluate(() => Array.from(bedrock.canvas.pressure_points()).map((v) => Math.round(v * 100) / 100)), [0.4, 0.7]);
+  await applied(() => { cs.setShowRecognizer(true); });
+  assert.equal(await frame.evaluate(() => bedrock.recognizerView.visible), true);
+  // Kept: the stored settings have them, with the canvas's other settings.
+  const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('bedrock.settings.v1')));
+  assert.deepEqual([stored.showLatency, stored.smoothing, stored.pressureCurve, stored.brush, stored.family], [false, 70, [[0.4, 0.7]], 'pencil', 'pencil']);
+  frame = await openFile(page, 'Physics.bedrock');
+  assert.deepEqual(await frame.evaluate(() => [bedrock.settings.smoothing, bedrock.handwriting.mode, document.getElementById('hud').hidden]), [70, 'live', true]);
+
+  // A pen trace is started and stopped from the plugin, not the menu.
+  assert.deepEqual(await page.evaluate(() => host.bridge.send('trace')), { recording: true });
+  assert.equal(await frame.evaluate(() => !!bedrock.input.trace), true);
+  assert.deepEqual(await page.evaluate(() => host.bridge.send('trace')), { recording: false });
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test("the pressure curve the plugin's settings draw is the engine's curve", async () => {
+  const { page, ctx } = await openHost();
+  const frame = await openFile(page, 'Physics.bedrock');
+  const sets = [[], [[0.5, 0.8]], [[0.5, 0.2]], [[0.2, 0.6], [0.5, 0.62], [0.8, 0.95]], [[0.1, 0.9], [0.3, 0.1], [0.6, 0.5], [0.605, 0.6], [0.63, 0.7], [0.9, 0.95], [0.95, 0.99], [0.97, 1]]];
+  const { curveSamples } = await import('../../web/src/canvas-settings.js');
+  for (const pts of sets) {
+    const engine = await frame.evaluate((p) => {
+      bedrock.canvas.set_pressure_points(new Float32Array(p.flat()));
+      return Array.from(bedrock.canvas.pressure_curve_samples(33));
+    }, pts);
+    // The engine works in f32: a thousandth of the height is far below a pixel.
+    const ours = curveSamples(pts, 33);
+    assert.equal(ours.length, engine.length);
+    ours.forEach((y, i) => assert.ok(Math.abs(y - engine[i]) < 1e-3, `${JSON.stringify(pts)} at ${i}: ${y} vs ${engine[i]}`));
+  }
+  await ctx.close();
+});
+
+test("the settings' pressure curve: tap to add a point, drag it, double-tap to remove it", async () => {
+  const { page, ctx, errors } = await openHost();
+  const r = await page.evaluate(async () => {
+    const { mountCurveEditor } = await import('/obsidian/src/canvas-settings.js');
+    const el = document.createElement('div');
+    el.style.cssText = 'position:fixed;left:0;top:0;width:200px;height:200px';
+    document.body.append(el);
+    let pts = [];
+    const changes = [];
+    const ed = mountCurveEditor(el, { points: () => pts, change: (p, done) => { pts = p; changes.push(done); } });
+    ed.el.style.cssText = 'width:200px;height:200px;display:block';
+    const ev = (type, x, y, target = ed.el, t = 0) => target.dispatchEvent(new PointerEvent(type, { clientX: x, clientY: y, bubbles: true, pointerId: 1, timeStamp: t }));
+    const out = {};
+    ev('pointerdown', 100, 40); // a point at (0.5, 0.8)
+    ev('pointermove', 60, 60);
+    ev('pointerup', 60, 60);
+    out.dragged = pts.map(([x, y]) => [Math.round(x * 100) / 100, Math.round(y * 100) / 100]);
+    out.circles = ed.el.querySelectorAll('circle').length;
+    out.line = ed.el.querySelector('.line').getAttribute('d').startsWith('M0.00 100.00');
+    await new Promise((r) => setTimeout(r, 400)); // not a double tap of the first one
+    const c = ed.el.querySelector('circle');
+    c.dispatchEvent(new PointerEvent('pointerdown', { clientX: 60, clientY: 60, bubbles: true, pointerId: 1 }));
+    ed.el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1 }));
+    ed.el.querySelector('circle').dispatchEvent(new PointerEvent('pointerdown', { clientX: 60, clientY: 60, bubbles: true, pointerId: 1 }));
+    out.removed = pts.length;
+    out.done = changes.includes(true);
+    return out;
+  });
+  assert.deepEqual(r, { dragged: [[0.3, 0.7]], circles: 1, line: true, removed: 0, done: true });
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});

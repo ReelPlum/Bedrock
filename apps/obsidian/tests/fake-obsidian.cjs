@@ -86,6 +86,7 @@ class Setting {
   constructor(el) { el?.settings?.push(this); }
   setName(n) { this.name = n; return this; }
   setDesc(d) { this.desc = d; return this; }
+  setHeading() { this.heading = true; return this; }
   add(kind, fn) {
     const c = { kind, options: {} };
     const api = {
@@ -94,6 +95,9 @@ class Setting {
       setValue(v) { c.value = v; return api; },
       setPlaceholder(p) { c.placeholder = p; return api; },
       setButtonText(t) { c.text = t; return api; },
+      setLimits(min, max, step) { Object.assign(c, { min, max, step }); return api; },
+      setDynamicTooltip() { return api; },
+      setDisabled(d) { c.disabled = d; return api; },
       onChange(f) { c.change = f; return api; },
       onClick(f) { c.click = f; return api; },
     };
@@ -105,6 +109,7 @@ class Setting {
   addText(fn) { return this.add('text', fn); }
   addButton(fn) { return this.add('button', fn); }
   addDropdown(fn) { return this.add('dropdown', fn); }
+  addSlider(fn) { return this.add('slider', fn); }
 }
 class Notice { constructor(msg) { Notice.shown.push(msg); } }
 Notice.shown = [];

@@ -108,6 +108,18 @@ export const VIEW_ONLY_HIDDEN = [
   '#record-trace',
 ];
 
+/** The menu's settings rows a host shows in its own settings instead (the
+ *  Obsidian plugin's settings tab, canvas-settings.js): the pen's feel,
+ *  handwriting recognition, what the canvas shows, and the debug rows. The
+ *  controls stay in the page, hidden, and the host's changes go through
+ *  them (`settings`). */
+export const HOST_SETTINGS_HIDDEN = [
+  '.row:has(#pressure)', '.row:has(#smoothing)', '.row:has(#smoother)', '.row:has(#finger-draw)',
+  '.row:has(#recognize)', '.row:has(#recognize-mode)', '.row:has(#scribble-erase)', '.row:has(#spelling)',
+  '.row:has(#show-recognizer)', '.row:has(#mirror-notes)', '.row:has(#hover-preview)', '.row:has(#show-minimap)',
+  '.row:has(#show-latency)', '#record-trace', '.row:has(#auto-perf)',
+];
+
 /** The buffer of a saved file, to hand to the host without a copy: a
  *  save is built fresh and not used again once written. Only a buffer the
  *  bytes fill alone, so nothing else is taken with it. */
@@ -123,7 +135,8 @@ function connect() {
   document.documentElement.dataset.host = name;
   // The host keeps the list of notes and makes new ones.
   const style = document.createElement('style');
-  style.textContent = '#btn-library, [data-action="new"], [data-action="open"], [data-action="export-all"] { display: none !important; }';
+  // Its settings tab has the canvas's settings (HOST_SETTINGS_HIDDEN).
+  style.textContent = `#btn-library, [data-action="new"], [data-action="open"], [data-action="export-all"], ${HOST_SETTINGS_HIDDEN.join(', ')} { display: none !important; }`;
   document.head.append(style);
   if (viewOnly) {
     document.documentElement.dataset.viewOnly = 'true';

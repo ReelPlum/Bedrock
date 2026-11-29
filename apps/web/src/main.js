@@ -23,6 +23,7 @@ import { buildReport, context as reportContext, sendReport } from './report-pane
 import * as reportPanel from './report-panel.js';
 import { asset, compileWasm, handedOver } from './assets.js';
 import { NoteLoading } from './note-loading.js';
+import { AUTO_PERF_CONSENT, HOST_SETTINGS, MAX_CURVE_POINTS, MIRROR_CONSENT_TEXT, SETTINGS_KEY, hostPatch } from './canvas-settings.js';
 
 // errors.js (a classic script) opens the report panel with this when the
 // module cannot be loaded by its address (inside the Obsidian plugin).
@@ -43,15 +44,6 @@ const DEFAULT_BRUSHES = {
 };
 // The pen family shares one toolbar slot; tapping the active one shows them all.
 const FAMILY = ['pen', 'pencil', 'fountain', 'marker'];
-const SETTINGS_KEY = 'bedrock.settings.v1';
-/** What turning "Mirror my notes" on agrees to (consent version 4). */
-const MIRROR_CONSENT_TEXT = 'Mirror your notes to improve Bedrock\'s handwriting recognition?\n\n'
-  + 'Bedrock will keep a copy of the handwriting in all your notes, including the notes you have now, in its private training backend, and keep it up to date as you write. '
-  + 'Your strokes are sent where they are on the page, with their timing, so recognition can learn from notes exactly as they were written.\n\n'
-  + 'Only handwriting is sent: no typed text, pictures, highlighter, titles, file names or folders. '
-  + 'When you erase something, it is deleted from the copy too. Deleting a note deletes its copy. '
-  + '"Delete my contributions" on the Train page deletes everything.\n\n'
-  + 'You can turn this off at any time in the settings.';
 const MINIMAP_REST_MS = 3000; // the minimap fades back after this long without the view moving
 const PALM_GRACE_MS = 400; // the chrome ignores touches until this long after the Pencil lifts
 const AUTOSAVE_MS = 400; // research target: every stroke saved locally within a second
@@ -66,17 +58,7 @@ const TUNE_DEFAULTS = {
   marker: { taper_start: 0, taper_end: 0, taper_fade: 0, pressure: 100, speed: 0 },
   highlighter: { taper_start: 0, taper_end: 0, taper_fade: 0, pressure: 100, speed: 0 },
 };
-const MAX_CURVE_POINTS = 6;
 const NEW_NOTE_PAPERS = ['grid', 'dots', 'lines', 'plain']; // grid first: the default for new notes
-
-function validCurve(c) {
-  if (!Array.isArray(c)) return null;
-  const pts = c.filter((p) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite))
-    .map(([x, y]) => [Math.min(0.98, Math.max(0.02, x)), Math.min(1, Math.max(0, y))])
-    .sort((a, b) => a[0] - b[0])
-    .slice(0, MAX_CURVE_POINTS);
-  return pts;
-}
 
 function loadSettings() {
   let s = {};
@@ -105,24 +87,9 @@ function loadSettings() {
     // The pen-family member shown in its slot when another tool is active.
     family: FAMILY.includes(s.family) ? s.family : 'pen',
     prevTool: s.prevTool || null,
-    fingerDraw: !!s.fingerDraw,
-    showLatency: !!s.showLatency,
-    showMinimap: s.showMinimap !== false,
-    hoverPreview: s.hoverPreview !== false,
-    recognize: s.recognize !== false,
-    recognizeMode: ['live', 'careful', 'both'].includes(s.recognizeMode) ? s.recognizeMode : 'both',
-    spelling: s.spelling !== false,
-    scribbleErase: s.scribbleErase !== false,
-    // Pressure feel, -100 (firm) .. 100 (soft); 0 is linear.
-    pressure: Number.isFinite(s.pressure) ? Math.max(-100, Math.min(100, s.pressure)) : 0,
-    // A hand-made pressure curve: inner points [[x, y], ...] in 0..1, or
-    // null to follow the firm/soft slider.
-    pressureCurve: validCurve(s.pressureCurve),
-    // Steady-hand smoothing for every pen, 0..100.
-    smoothing: Number.isFinite(s.smoothing) ? Math.max(0, Math.min(100, s.smoothing)) : 0,
-    // How pen input is smoothed: 'modeler' (Google's Ink Stroke Modeler)
-    // or 'classic' (Bedrock's own filters, used before the modeler).
-    smoother: s.smoother === 'classic' ? 'classic' : 'modeler',
+    // The pen's feel, recognition and what the canvas shows: in a host's
+    // own settings when there is a host (canvas-settings.js), read the same.
+    ...Object.fromEntries(Object.entries(HOST_SETTINGS).map(([k, f]) => [k, f(s[k])])),
     lastNote: s.lastNote || null,
     // The folder the notes list shows; new notes go there.
     libraryFolder: typeof s.libraryFolder === 'string' ? s.libraryFolder : null,
@@ -131,10 +98,6 @@ function loadSettings() {
 
 const settings = loadSettings();
 
-const AUTO_PERF_CONSENT = 'Send performance reports automatically?\n\n'
-  + 'When Bedrock is slow (the pen lags, it stutters, a tap or a save takes long), it sends a short report to the Bedrock team by itself: '
-  + 'what was slow and for how long, and what Bedrock was doing then (job names such as "save", the tool, a rough stroke count and zoom, how handwriting is read, the app version and the kind of device).\n\n'
-  + 'No notes, no words, no file names, nothing about you. At most 3 reports a day. You can switch this off in the menu at any time.';
 function saveSettings() {
   try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (_) { /* ignore */ }
 }
@@ -1816,20 +1779,67 @@ async function main() {
   // Record a pen trace: everything the pen, fingers and mouse do, as the
   // engine receives it, saved as a file the engine's replay test can run.
   // Real traces are how a bug in the feel of the ink gets a test.
+  // In a host it is started and stopped from the host (the plugin's
+  // "Record a pen trace" command), not the menu.
   const traceButton = $('record-trace');
-  traceButton.addEventListener('click', async () => {
+  async function toggleTrace() {
     if (!input.trace) {
       input.startTrace();
       traceButton.textContent = 'Stop and save the pen trace';
-      toast('Recording the pen. Write, then choose “Stop and save the pen trace” in the menu.', 5000);
-      return;
+      toast(host
+        ? 'Recording the pen. Write, then run “Record a pen trace” again to stop and save it.'
+        : 'Recording the pen. Write, then choose “Stop and save the pen trace” in the menu.', 5000);
+      return true;
     }
     const trace = input.stopTrace();
     traceButton.textContent = 'Record a pen trace';
-    if (!trace.events.length) return toast('Nothing was recorded.');
+    if (!trace.events.length) { toast('Nothing was recorded.'); return false; }
     const stamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-');
     await saveFile(new TextEncoder().encode(JSON.stringify(trace)), `bedrock-trace-${stamp}.json`, 'application/json');
-  });
+    return false;
+  }
+  traceButton.addEventListener('click', () => { toggleTrace(); });
+
+  // The host's settings changed (the plugin's settings tab, which also
+  // wrote them into the stored settings): each is applied exactly as its
+  // menu control would, through that control, which stays in the page
+  // hidden. `showRecognizer` opens or closes the recogniser view; `mirror`
+  // says "Mirror my notes" was just turned on or off there.
+  const HOST_CONTROLS = {
+    pressure: ['pressure', 'value', 'input'],
+    smoothing: ['smoothing', 'value', 'input'],
+    smoother: ['smoother', 'value', 'change'],
+    fingerDraw: ['finger-draw', 'checked', 'change'],
+    recognize: ['recognize', 'checked', 'change'],
+    recognizeMode: ['recognize-mode', 'value', 'change'],
+    scribbleErase: ['scribble-erase', 'checked', 'change'],
+    spelling: ['spelling', 'checked', 'change'],
+    hoverPreview: ['hover-preview', 'checked', 'change'],
+    showMinimap: ['show-minimap', 'checked', 'change'],
+    showLatency: ['show-latency', 'checked', 'change'],
+  };
+  function applyHostSettings(patch = {}) {
+    const p = hostPatch(patch);
+    for (const [key, [id, prop, event]] of Object.entries(HOST_CONTROLS)) {
+      if (!(key in p)) continue;
+      $(id)[prop] = p[key];
+      $(id).dispatchEvent(new Event(event));
+    }
+    if ('pressureCurve' in p) {
+      settings.pressureCurve = p.pressureCurve;
+      saveSettings();
+      applyPressure();
+    }
+    if ('showRecognizer' in patch) {
+      recognizerView.visible = !!patch.showRecognizer;
+      $('show-recognizer').checked = !!patch.showRecognizer;
+    }
+    if ('mirror' in patch) {
+      $('mirror-notes').checked = collect.isMirroring();
+      if (patch.mirror && collect.isMirroring()) window.bedrock?.mirrorAll?.();
+    }
+    return true;
+  }
 
   // ----- pictures and text boxes ---------------------------------------------------
   // Insert from the menu (Photos, camera or Files on iPad), by pasting (as
@@ -2026,6 +2036,11 @@ async function main() {
       wordMenu.setInset(bottom);
       keepInView.setInset(bottom);
     });
+    // The pen's feel, recognition and what the canvas shows are set in the
+    // host's settings (toolbar-and-settings spec); a pen trace is started
+    // and stopped there. Answers whether a trace is being recorded.
+    host.on('settings', (patch) => applyHostSettings(patch));
+    host.on('trace', async () => ({ recording: await toggleTrace() }));
     host.ready();
   }
 }

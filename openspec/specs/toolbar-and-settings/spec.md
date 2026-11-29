@@ -123,8 +123,88 @@ minimap and toolbar".
 - **THEN** it ends on screen and scrolls to its last item
 <!-- test-js: apps/web/tests/app.test.mjs :: the main menu fits a short screen and scrolls -->
 
+### Requirement: In Obsidian the canvas's settings SHALL be in the plugin's settings tab, not the canvas menu
+
+In the Obsidian plugin the canvas menu keeps only what belongs to the note
+or the view in front of you (paper, toolbar position, reset positions, show
+all ink, tags and links, export, report a problem). The pen's feel,
+handwriting recognition, what the canvas shows, and the debug tools are in
+the plugin's settings tab (Obsidian's Settings → Bedrock), under three
+headings:
+
+| Heading | Settings |
+|---|---|
+| Writing | Pen pressure (firm to soft), Pressure curve (drag, tap to add, double-tap to remove, Reset curve), Steady hand, Line smoothing, Draw with finger, Scribble over ink to erase it, Show the tool under a hovering Pencil, Show minimap |
+| Handwriting | Recognise handwriting, Reading (live, careful or both, which belongs with recognising), Check spelling, Mirror the handwriting of my notes |
+| Debug | Show latency, Show and correct what the recogniser reads, Send performance reports automatically, Record a pen trace (the command "Record a pen trace (debug)", run in a note) |
+
+The Debug heading holds what is there to find and report problems, not to
+write with: the latency readout, the recogniser's panel, automatic
+performance reports and pen traces.
+
+The web app has no settings page of its own, so it keeps every one of
+these in its menu, unchanged.
+
+**No data format changes.** The settings stay where the canvas has always
+kept them, `bedrock.settings.v1` in the device's local storage (the canvas
+in Obsidian is a page of Obsidian's own origin, so the plugin's window
+reads and writes the same storage), with the same names and values
+(`apps/web/src/canvas-settings.js`, used by both). "Mirror my notes" keeps
+its state and consent in the training state (`note-mirrors`), automatic
+reports in `bedrock.perf.v1` (`performance`). "Show and correct what the
+recogniser reads" is not saved, as before: it stays on for notes opened
+until Obsidian closes. A change in the settings tab is written there and
+sent to each open note (`settings { ...changed }` over the bridge), which
+applies it through its own (hidden) menu control, exactly as the menu
+did.
+
+#### Scenario: Settings saved before they moved
+- **GIVEN** settings saved by the canvas menu before this change (`apps/obsidian/tests/fixtures/canvas-settings-before-plugin-settings.json`, never regenerated)
+- **WHEN** the plugin's settings tab and a note open
+- **THEN** both show and use them as they were; a change in the tab rewrites only that setting, every other setting the canvas keeps (tools, colours, layout) stays as it was; nothing saved or something broken gives the defaults
+<!-- test-js: apps/obsidian/tests/unit.test.mjs :: canvas settings saved before they moved to the settings tab are read the same, and a change keeps every other setting -->
+<!-- test-js: apps/obsidian/tests/host.test.mjs :: in Obsidian the canvas menu leaves its settings to the plugin's settings tab, whose changes reach the open note at once and stay -->
+
+#### Scenario: The settings tab
+- **GIVEN** the plugin's settings tab
+- **WHEN** it is opened
+- **THEN** after the plugin's own settings come the Writing, Handwriting and Debug headings with the settings above, showing what is saved; a change is saved and sent to every open note at once, and not to notes already closed
+<!-- test-js: apps/obsidian/tests/plugin.test.mjs :: the canvas's settings are in the settings tab, under Writing, Handwriting and Debug, and reach the open notes at once -->
+
+#### Scenario: The canvas menu in Obsidian
+- **GIVEN** a note open in Obsidian
+- **WHEN** its menu is opened
+- **THEN** none of the moved settings and no "Record a pen trace" are in it; paper, toolbar, reset positions, show all ink and report a problem are; a change made in the settings tab applies to the open note at once (the minimap, the latency readout, the reading mode, smoothing, the pressure curve, the recogniser's panel) and is still there when a note opens again
+<!-- test-js: apps/obsidian/tests/host.test.mjs :: in Obsidian the canvas menu leaves its settings to the plugin's settings tab, whose changes reach the open note at once and stay -->
+
+#### Scenario: The pressure curve in the settings
+- **GIVEN** the Pressure curve setting
+- **WHEN** a point is tapped in, dragged or double-tapped away, or the pen pressure slider moved
+- **THEN** the curve follows, drawn as the engine draws with it (the same monotone curve as `PressureCurve` in bedrock-core, to a thousandth), and the slider starts a one-point curve again, as in the canvas menu
+<!-- test-js: apps/obsidian/tests/host.test.mjs :: the settings' pressure curve: tap to add a point, drag it, double-tap to remove it -->
+<!-- test-js: apps/obsidian/tests/host.test.mjs :: the pressure curve the plugin's settings draw is the engine's curve -->
+<!-- test-js: apps/obsidian/tests/unit.test.mjs :: the pressure curve drawn in the settings is the curve the engine draws with -->
+
+#### Scenario: Consent in the settings
+- **GIVEN** "Mirror the handwriting of my notes" or "Send performance reports automatically" in the settings tab
+- **WHEN** it is switched on
+- **THEN** the same consent as in the canvas is asked first, in a window, and saying no leaves it off; mirroring needs saving set up on the Train page first and says so; while Bedrock is invite-only, mirroring is part of using it and cannot be switched here; when mirroring is switched on, the open notes are mirrored
+<!-- test-js: apps/obsidian/tests/unit.test.mjs :: mirroring notes and automatic performance reports are switched on in the settings only after consent -->
+<!-- test-js: apps/obsidian/tests/plugin.test.mjs :: mirroring and automatic performance reports in the settings ask for consent first; the toggle follows the answer -->
+
+#### Scenario: A pen trace in Obsidian
+- **GIVEN** a note open on an iPad
+- **WHEN** "Record a pen trace (debug)" is run from the command palette, and run again
+- **THEN** the first starts recording the pen in that note, the second stops and saves the trace; with no note open (or view only) the command is not offered
+<!-- test-js: apps/obsidian/tests/plugin.test.mjs :: a pen trace is started and stopped in the open note from the command palette -->
+<!-- test-js: apps/obsidian/tests/host.test.mjs :: in Obsidian the canvas menu leaves its settings to the plugin's settings tab, whose changes reach the open note at once and stay -->
+
 ## Open source used
-None. The layout is a few lines of geometry (`apps/web/src/layout.js`):
+None. The settings tab uses Obsidian's own plugin API (`PluginSettingTab`,
+`Setting`, `Modal`). Its pressure curve is a small SVG like the canvas
+menu's; the curve's few lines of maths are the engine's, written again in
+JavaScript (`curveSamples`) because the plugin's window does not load the
+engine, and a browser test holds the two to the same curve. The layout is a few lines of geometry (`apps/web/src/layout.js`):
 nearest edge, a share along it, corner snapping and stepping aside. Drag and
 snap libraries (interact.js, Draggable from GSAP, dnd-kit) were considered;
 they solve free dragging and sortable lists, and would add a dependency that
