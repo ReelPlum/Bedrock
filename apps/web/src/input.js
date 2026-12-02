@@ -65,7 +65,7 @@ function kindOf(e) {
 }
 
 export class InputController {
-  constructor(stage, canvas, { onFrame, onCommit, onHover, onLongPress, wheelZooms = false } = {}) {
+  constructor(stage, canvas, { onFrame, onCommit, onHover, onLongPress, onHeldFinger, wheelZooms = false } = {}) {
     this.stage = stage;
     // Scrolling (wheel, two fingers on a trackpad) zooms instead of moving
     // the page (a view-only note on a computer, where dragging moves it).
@@ -79,6 +79,12 @@ export class InputController {
     // Called with { x, y, pointerType } when a pointer is held still; return
     // true if it opened something, and the touch is then not drawn.
     this.onLongPress = onLongPress || null;
+    // Called with { x, y } as a finger the engine says was held still (not
+    // a palm, not two fingers, see Engine::finger_held) lifts, inside the
+    // pointerup handler, so it may read the clipboard (the iPad shows its
+    // Paste button). Return true to take the touch: it is cancelled, so a
+    // finger that draws leaves no dot.
+    this.onHeldFinger = onHeldFinger || null;
     this.presses = new Map(); // pointerId -> { x, y, timer }
     this.rect = stage.getBoundingClientRect();
     this.frameRequested = false;
@@ -182,6 +188,13 @@ export class InputController {
       this.canvas.pointer_cancel(e.pointerId, kind);
     } else {
       const s = sampleFrom(e, this.rect);
+      if (kind === 'touch' && this.onHeldFinger && e.type === 'pointerup' && this.canvas.finger_held?.(e.pointerId, s.time)
+        && this.onHeldFinger({ x: s.x, y: s.y })) {
+        this._record('cancel', e.pointerId, kind, s);
+        this.canvas.pointer_cancel(e.pointerId, kind);
+        this.requestFrame();
+        return;
+      }
       if (kind === 'pen' || kind === 'eraser') s.pressure = 0;
       this._send('pointer_up', e.pointerId, kind, s);
       this.onCommit();

@@ -122,6 +122,13 @@ struct TouchGesture {
     /// Where the page was when the first finger touched down, so a palm
     /// that moved it before the pen landed can be undone.
     camera_at_start: Camera,
+    /// Where the first finger touched down, and the farthest it has been
+    /// from there (css px), to tell a finger held still (see
+    /// [`Engine::finger_held`]).
+    origin: Vec2,
+    drift: f64,
+    /// The pencil hovered while this gesture's fingers rested: a palm.
+    pen_nearby: bool,
 }
 
 /// Gestures whose meaning lives in the app (e.g. which tool is current).
@@ -137,6 +144,11 @@ pub const PALM_GRACE_MS: f64 = 500.0;
 /// A touch that began at most this long before the pen landed, and still
 /// rests on the glass, was the palm: the page goes back to where it was.
 pub const PALM_LEAD_MS: f64 = 1000.0;
+
+/// A finger resting at least this long, moving at most
+/// [`HOLD_MAX_DRIFT`] css px, is held still: lifting it offers Paste.
+pub const HOLD_MS: f64 = 550.0;
+pub const HOLD_MAX_DRIFT: f64 = 10.0;
 
 pub const TAP_MAX_MS: f64 = 300.0;
 pub const TAP_MAX_MOVE: f64 = 12.0;
@@ -403,6 +415,9 @@ impl Engine {
         if matches!(kind, PointerKind::Pen | PointerKind::PenEraser) {
             self.last_pen = self.last_pen.max(s.time);
         }
+        if kind == PointerKind::Touch && self.touch.touches.contains_key(&id) {
+            self.touch.drift = self.touch.drift.max(s.pos().distance(self.touch.origin));
+        }
         if kind == PointerKind::Touch && self.touch.touches.contains_key(&id) && !self.is_pointer_active(id) {
             self.touch_move(id, s);
             return;
@@ -585,7 +600,27 @@ impl Engine {
     pub fn pen_hover(&mut self, time: f64) {
         if !self.view_only {
             self.last_pen = self.last_pen.max(time);
+            if !self.touch.touches.is_empty() {
+                self.touch.pen_nearby = true;
+            }
         }
+    }
+
+    /// Is finger `id`, lifting at `time`, a finger held still: the only
+    /// finger of its gesture, resting at least [`HOLD_MS`] and moving at
+    /// most [`HOLD_MAX_DRIFT`], with no pen landing or hovering meanwhile?
+    /// Then the app offers Paste instead of ending the touch. Palms are
+    /// never held fingers: touches palm rejection ignored are not in the
+    /// gesture, and a pen landing clears it. Call before `pointer_up`.
+    pub fn finger_held(&self, id: i32, time: f64) -> bool {
+        let t = &self.touch;
+        !self.view_only
+            && !self.pen_down
+            && t.max_touches == 1
+            && t.touches.contains_key(&id)
+            && !t.pen_nearby
+            && time - t.start_time >= HOLD_MS
+            && t.drift <= HOLD_MAX_DRIFT
     }
 
     fn is_pointer_active(&self, id: i32) -> bool {
@@ -662,7 +697,12 @@ impl Engine {
 
     fn touch_down(&mut self, id: i32, s: ScreenSample) {
         if self.touch.touches.is_empty() {
-            self.touch = TouchGesture { start_time: s.time, camera_at_start: self.camera, ..Default::default() };
+            self.touch = TouchGesture {
+                start_time: s.time,
+                camera_at_start: self.camera,
+                origin: s.pos(),
+                ..Default::default()
+            };
         }
         self.touch.touches.insert(id, s.pos());
         self.touch.max_touches = self.touch.max_touches.max(self.touch.touches.len());
@@ -940,11 +980,20 @@ impl Engine {
     /// Place a text box in the middle of the view, `width`×`height` css px
     /// on screen at this zoom, and select it.
     pub fn insert_text(&mut self, text: &str, width_css: f64, height_css: f64) -> StrokeId {
+        self.insert_text_around(text, width_css, height_css, None)
+    }
+
+    /// As [`Engine::insert_text`], centred on the screen point `x`, `y`
+    /// (where a finger was held), kept inside the view.
+    pub fn insert_text_at(&mut self, text: &str, width_css: f64, height_css: f64, x: f64, y: f64) -> StrokeId {
+        self.insert_text_around(text, width_css, height_css, Some(Vec2::new(x, y)))
+    }
+
+    fn insert_text_around(&mut self, text: &str, width_css: f64, height_css: f64, at: Option<Vec2>) -> StrokeId {
         let z = self.camera.zoom.max(1e-9);
         let size = Vec2::new(width_css.max(1.0) / z, height_css.max(1.0) / z);
-        let view = self.camera.visible_world();
-        let c = Vec2::new((view.min.x + view.max.x) / 2.0, (view.min.y + view.max.y) / 2.0);
-        let id = self.doc.add_text(text, Rect { min: c - size * 0.5, max: c + size * 0.5 });
+        let rect = self.place(size, at);
+        let id = self.doc.add_text(text, rect);
         self.selection = vec![id];
         self.dirty = true;
         id
@@ -953,17 +1002,61 @@ impl Engine {
     /// Place a picture in the middle of the view, at most 60% of it (and
     /// never larger than its own pixels at this zoom), and select it.
     pub fn insert_image(&mut self, file: &str, bytes: Option<Vec<u8>>, width_px: f64, height_px: f64) -> StrokeId {
+        self.insert_image_around(file, bytes, width_px, height_px, None)
+    }
+
+    /// As [`Engine::insert_image`], centred on the screen point `x`, `y`
+    /// (where a finger was held), kept inside the view.
+    pub fn insert_image_at(
+        &mut self,
+        file: &str,
+        bytes: Option<Vec<u8>>,
+        width_px: f64,
+        height_px: f64,
+        x: f64,
+        y: f64,
+    ) -> StrokeId {
+        self.insert_image_around(file, bytes, width_px, height_px, Some(Vec2::new(x, y)))
+    }
+
+    fn insert_image_around(
+        &mut self,
+        file: &str,
+        bytes: Option<Vec<u8>>,
+        width_px: f64,
+        height_px: f64,
+        at: Option<Vec2>,
+    ) -> StrokeId {
         let (w, h) = (width_px.max(1.0), height_px.max(1.0));
         let view = self.camera.visible_world();
         let fit = (view.width() * 0.6 / w).min(view.height() * 0.6 / h).min(1.0 / self.camera.zoom.max(1e-9) * 1.0);
         let fit = if fit > 0.0 && fit.is_finite() { fit } else { 1.0 };
         let size = Vec2::new(w * fit, h * fit);
-        let c = Vec2::new((view.min.x + view.max.x) / 2.0, (view.min.y + view.max.y) / 2.0);
-        let rect = Rect { min: c - size * 0.5, max: c + size * 0.5 };
+        let rect = self.place(size, at);
         let id = self.doc.add_image(file, bytes, rect);
         self.selection = vec![id];
         self.dirty = true;
         id
+    }
+
+    /// A `size` (world units) box centred on the screen point `at`, moved
+    /// just enough to be inside the view where it fits; the middle of the
+    /// view without a point.
+    fn place(&self, size: Vec2, at: Option<Vec2>) -> Rect {
+        let view = self.camera.visible_world();
+        let mid = Vec2::new((view.min.x + view.max.x) / 2.0, (view.min.y + view.max.y) / 2.0);
+        let Some(at) = at else { return Rect { min: mid - size * 0.5, max: mid + size * 0.5 } };
+        let c = self.camera.screen_to_world(at);
+        let keep = |c: f64, half: f64, lo: f64, hi: f64| {
+            if hi - lo <= half * 2.0 {
+                (lo + hi) / 2.0
+            } else {
+                c.clamp(lo + half, hi - half)
+            }
+        };
+        let c =
+            Vec2::new(keep(c.x, size.x / 2.0, view.min.x, view.max.x), keep(c.y, size.y / 2.0, view.min.y, view.max.y));
+        Rect { min: c - size * 0.5, max: c + size * 0.5 }
     }
 
     pub fn pan(&mut self, dx: f64, dy: f64) {
@@ -1386,6 +1479,103 @@ mod tests {
         draw(&mut e, 1, PointerKind::Pen, (100.0, 100.0), (200.0, 100.0), 300.0);
         assert_eq!(e.camera, cam, "the page is back where it was before the palm");
         assert_eq!(e.doc.len(), 1);
+    }
+
+    /// Holds a lone finger at (x, y) from `t0` for `ms`, wobbling by `wobble`
+    /// px, and asks if it is held at lift (the app asks before pointer_up).
+    fn hold(e: &mut Engine, id: i32, t0: f64, ms: f64, wobble: f64) -> bool {
+        e.pointer_down(id, PointerKind::Touch, ScreenSample::new(300.0, 300.0, 0.0, t0));
+        e.pointer_move(id, PointerKind::Touch, ScreenSample::new(300.0 + wobble, 300.0, 0.0, t0 + ms / 2.0));
+        e.pointer_move(id, PointerKind::Touch, ScreenSample::new(300.0, 300.0 + wobble, 0.0, t0 + ms));
+        let held = e.finger_held(id, t0 + ms);
+        e.pointer_cancel(id, PointerKind::Touch);
+        held
+    }
+
+    #[test]
+    fn a_finger_held_still_is_a_hold() {
+        for fingers_draw in [false, true] {
+            let mut e = eng();
+            e.finger_drawing = fingers_draw;
+            assert!(hold(&mut e, 5, 10_000.0, HOLD_MS, 3.0), "finger drawing {fingers_draw}");
+            // Cancelled, not ended: a finger that draws leaves no dot.
+            assert_eq!(e.doc.len(), 0);
+            assert!(!e.is_drawing());
+        }
+    }
+
+    #[test]
+    fn a_moved_short_or_second_finger_touch_is_not_a_hold() {
+        let mut e = eng();
+        assert!(!hold(&mut e, 5, 10_000.0, HOLD_MS - 50.0, 0.0), "too short");
+        assert!(!hold(&mut e, 5, 20_000.0, HOLD_MS, HOLD_MAX_DRIFT + 5.0), "moved");
+        e.finger_drawing = true;
+        assert!(!hold(&mut e, 5, 30_000.0, 900.0, 40.0), "drew a line");
+        e.finger_drawing = false;
+        // Two fingers resting, even when one lifts first.
+        e.pointer_down(5, PointerKind::Touch, ScreenSample::new(300.0, 300.0, 0.0, 40_000.0));
+        e.pointer_down(6, PointerKind::Touch, ScreenSample::new(400.0, 300.0, 0.0, 40_010.0));
+        e.pointer_up(6, PointerKind::Touch, Some(ScreenSample::new(400.0, 300.0, 0.0, 40_100.0)));
+        assert!(!e.finger_held(5, 41_000.0));
+        e.pointer_up(5, PointerKind::Touch, Some(ScreenSample::new(300.0, 300.0, 0.0, 41_000.0)));
+        // View only never pastes.
+        e.view_only = true;
+        assert!(!hold(&mut e, 5, 50_000.0, HOLD_MS, 0.0), "view only");
+    }
+
+    #[test]
+    fn a_palm_is_never_a_hold() {
+        let mut e = eng();
+        // Resting while the pen writes.
+        e.pointer_down(1, PointerKind::Pen, ScreenSample::new(0.0, 0.0, 0.5, 0.0));
+        assert!(!hold(&mut e, 9, 1.0, 900.0, 0.0), "pen down");
+        e.pointer_up(1, PointerKind::Pen, Some(ScreenSample::new(0.0, 0.0, 0.0, 1_000.0)));
+        // Landing just after the pen lifted.
+        assert!(!hold(&mut e, 9, 1_000.0 + PALM_GRACE_MS - 10.0, 900.0, 0.0), "just after the pen");
+        // Landing first, then the pencil hovers while the hand rests.
+        e.pointer_down(9, PointerKind::Touch, ScreenSample::new(300.0, 300.0, 0.0, 10_000.0));
+        e.pen_hover(10_300.0);
+        assert!(!e.finger_held(9, 11_000.0), "the pencil hovered");
+        e.pointer_cancel(9, PointerKind::Touch);
+        // Landing first, then the pen writes while the hand rests.
+        e.pointer_down(9, PointerKind::Touch, ScreenSample::new(300.0, 300.0, 0.0, 20_000.0));
+        draw(&mut e, 1, PointerKind::Pen, (10.0, 10.0), (60.0, 10.0), 20_200.0);
+        assert!(!e.finger_held(9, 21_000.0), "the pen landed");
+        e.pointer_cancel(9, PointerKind::Touch);
+        // A finger well after the pen is held.
+        assert!(hold(&mut e, 9, 30_000.0, HOLD_MS, 0.0));
+    }
+
+    #[test]
+    fn a_picture_is_placed_at_a_point_and_kept_in_view() {
+        let mut e = eng();
+        e.camera.zoom = 2.0;
+        e.camera.offset = Vec2::new(100.0, 50.0);
+        // 100×60 px picture at zoom 2: 50×30 world units, as from the menu.
+        let id = e.insert_image_at("images/a.png", None, 100.0, 60.0, 300.0, 200.0);
+        let r = e.doc.image(id).unwrap().rect();
+        let c = e.camera.screen_to_world(Vec2::new(300.0, 200.0));
+        assert_eq!(((r.min.x + r.max.x) / 2.0, (r.min.y + r.max.y) / 2.0), (c.x, c.y));
+        assert_eq!((r.width(), r.height()), (50.0, 30.0));
+        assert_eq!(e.selection(), vec![id]);
+        // At the very corner of the screen it is pushed back into view.
+        let id = e.insert_image_at("images/a.png", None, 100.0, 60.0, 2.0, 2.0);
+        let r = e.doc.image(id).unwrap().rect();
+        let view = e.camera.visible_world();
+        assert_eq!((r.min.x, r.min.y), (view.min.x, view.min.y));
+        // The menu's insert still uses the middle of the view.
+        let id = e.insert_image("images/a.png", None, 100.0, 60.0);
+        let r = e.doc.image(id).unwrap().rect();
+        assert_eq!((r.min.x + r.max.x) / 2.0, (view.min.x + view.max.x) / 2.0);
+    }
+
+    #[test]
+    fn a_text_box_is_placed_at_a_point() {
+        let mut e = eng();
+        let id = e.insert_text_at("milk", 80.0, 20.0, 700.0, 500.0);
+        let r = e.doc.image(id).unwrap().rect();
+        assert_eq!(((r.min.x + r.max.x) / 2.0, (r.min.y + r.max.y) / 2.0), (700.0, 500.0));
+        assert_eq!(e.selection(), vec![id]);
     }
 
     #[test]

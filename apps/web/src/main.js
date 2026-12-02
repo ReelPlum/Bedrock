@@ -245,6 +245,8 @@ async function main() {
   let noteInfo = null;
   let selectionView = null;
   let pictures = null;
+  // Pastes where a finger was held (set with the pictures below).
+  let pasteAt = null;
   let lastRevision = -1;
   let lastView = '';
   const frameStats = { full: 0, inkOnly: 0 }; // for the tests
@@ -299,6 +301,9 @@ async function main() {
     onHover: (p) => showHover(p),
     // Holding the selection opens its menu; holding a word opens the word's.
     onLongPress: (p) => wordMenu?.openSelectionAt(p.x, p.y) || wordMenu?.openAt(p.x, p.y) || false,
+    // A finger held still and lifted offers the system's Paste there (on
+    // an iPad its own Paste button by the finger).
+    onHeldFinger: (p) => pasteAt?.(p.x, p.y) || false,
   });
 
   function resize() {
@@ -1842,13 +1847,14 @@ async function main() {
     scheduleSave();
     input.requestFrame();
   }
-  async function insertPictures(blobs) {
+  async function insertPictures(blobs, at = null) {
     let n = 0;
     for (const blob of blobs) {
       try {
         const p = await preparePicture(blob);
         if (settings.tool !== 'lasso') selectTool('lasso', { noToggle: true });
-        canvas.insert_image(p.file, p.bytes, p.width, p.height);
+        if (at) canvas.insert_image_at(p.file, p.bytes, p.width, p.height, at.x, at.y);
+        else canvas.insert_image(p.file, p.bytes, p.width, p.height);
         n++;
       } catch (e) {
         console.warn('picture not inserted', e);
@@ -1858,12 +1864,13 @@ async function main() {
     if (n) afterInsert();
     return n;
   }
-  function insertText(raw) {
+  function insertText(raw, at = null) {
     const text = tidyText(raw);
     if (!text.trim()) return false;
     if (settings.tool !== 'lasso') selectTool('lasso', { noToggle: true });
     const m = measureText(text, TEXT_SIZE_CSS);
-    canvas.insert_text(text, m.width, m.height);
+    if (at) canvas.insert_text_at(text, m.width, m.height, at.x, at.y);
+    else canvas.insert_text(text, m.width, m.height);
     afterInsert();
     return true;
   }
@@ -1899,6 +1906,27 @@ async function main() {
         toast('Pasting needs permission to read the clipboard', 2500);
       }
     }
+  };
+  // A finger held still on the page, as it lifts: ask for the clipboard
+  // right here in the pointerup (WebKit lets a page read it only during a
+  // gesture; on an iPad this shows its Paste button), and put what is
+  // pasted where the finger was. Safari shows nothing to the page before
+  // Paste is tapped, so an empty clipboard or a dismissed button is quiet.
+  pasteAt = (x, y) => {
+    if (viewOnly || !navigator.clipboard?.read) return false;
+    const at = { x, y };
+    navigator.clipboard.read().then(async (items) => {
+      const pics = [];
+      for (const item of items) {
+        const type = item.types.find((t) => t.startsWith('image/'));
+        if (type) pics.push(await item.getType(type));
+      }
+      if (pics.length) { await insertPictures(pics, at); return; }
+      for (const item of items) {
+        if (item.types.includes('text/plain') && insertText(await (await item.getType('text/plain')).text(), at)) return;
+      }
+    }).catch(() => { /* Paste not tapped, or no permission */ });
+    return true;
   };
   document.addEventListener('paste', (e) => {
     if (viewOnly) return;

@@ -211,6 +211,12 @@ impl Canvas {
         self.engine.pointer_cancel(id, pointer_kind(kind));
     }
 
+    /// Is finger `id`, lifting at `time` (Unix ms), held still, so lifting
+    /// it offers Paste? Ask before `pointer_up`; palms never are.
+    pub fn finger_held(&self, id: i32, time: f64) -> bool {
+        self.engine.finger_held(id, time)
+    }
+
     pub fn is_drawing(&self) -> bool {
         self.engine.is_drawing()
     }
@@ -660,6 +666,23 @@ impl Canvas {
         Ok(self.engine.insert_image(file, Some(bytes), width_px, height_px).to_string())
     }
 
+    /// As `insert_image`, centred on the screen point `x`, `y` (css px,
+    /// where a finger was held), kept inside the view.
+    pub fn insert_image_at(
+        &mut self,
+        file: &str,
+        bytes: Vec<u8>,
+        width_px: f64,
+        height_px: f64,
+        x: f64,
+        y: f64,
+    ) -> Result<String, JsValue> {
+        if !file.starts_with(format::IMAGES_DIR) || file.contains("..") || bytes.is_empty() {
+            return Err(JsValue::from_str("not a picture file"));
+        }
+        Ok(self.engine.insert_image_at(file, Some(bytes), width_px, height_px, x, y).to_string())
+    }
+
     /// Pictures and text boxes on the page that have no pixels yet: picture
     /// files, and `text:<text>` for text boxes (decode or draw them and pass
     /// them to `set_image_pixels`).
@@ -684,6 +707,21 @@ impl Canvas {
             return Err(JsValue::from_str("no text"));
         }
         Ok(self.engine.insert_text(text, width_css, height_css).to_string())
+    }
+
+    /// As `insert_text`, centred on the screen point `x`, `y`.
+    pub fn insert_text_at(
+        &mut self,
+        text: &str,
+        width_css: f64,
+        height_css: f64,
+        x: f64,
+        y: f64,
+    ) -> Result<String, JsValue> {
+        if text.trim().is_empty() {
+            return Err(JsValue::from_str("no text"));
+        }
+        Ok(self.engine.insert_text_at(text, width_css, height_css, x, y).to_string())
     }
 
     /// The picture files the page uses (what a saved note contains).

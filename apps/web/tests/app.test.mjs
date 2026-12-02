@@ -2587,6 +2587,120 @@ test('paste works as the system does: a picture pastes a picture, text pastes a 
   await ctx.close();
 });
 
+// Paste where a finger is held. The clipboard is a stand-in that records
+// each read, as the iPad's Paste button would be tapped.
+const fakeClipboard = `(items) => {
+  window.clipboardReads = 0;
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+    read: async () => { window.clipboardReads++; return items(); },
+  } });
+}`;
+
+test('a finger held still offers Paste, and the picture lands where the finger was', async () => {
+  const { page, ctx, errors } = await openApp(env);
+  const r = await page.evaluate(async ([make, fake]) => {
+    const pic = await eval(make)(120, 80, '#1e88e5');
+    let next = () => [new ClipboardItem({ 'image/png': pic })];
+    eval(fake)(() => next());
+    bedrock.canvas.set_finger_drawing(true);
+    const st = document.getElementById('stage').getBoundingClientRect();
+    const hold = async (x, y) => {
+      const t0 = performance.now();
+      t.ev('pointerdown', 7, 'touch', st.left + x, st.top + y, { time: t0 });
+      t.ev('pointermove', 7, 'touch', st.left + x + 3, st.top + y, { time: t0 + 300 });
+      t.ev('pointerup', 7, 'touch', st.left + x + 3, st.top + y, { time: t0 + 700 });
+      for (let i = 0; i < 40 && !(window.clipboardReads && !bedrock.canvas.missing_images().length && JSON.parse(bedrock.canvas.export_json()).images?.length); i++) await t.frame();
+    };
+    await hold(250, 200);
+    const note = JSON.parse(bedrock.canvas.export_json());
+    const img = note.images?.[0];
+    const [ox, oy, zoom] = bedrock.canvas.camera();
+    const centre = img && [Math.round((img.x + img.w / 2 - ox) * zoom), Math.round((img.y + img.h / 2 - oy) * zoom)];
+    const picture = { reads: window.clipboardReads, images: note.images?.length || 0, strokes: bedrock.canvas.stroke_count(), centre,
+      selected: JSON.parse(bedrock.canvas.selection_json()).images.length };
+    // Text pastes as a text box at the point.
+    next = () => [new ClipboardItem({ 'text/plain': new Blob(['milk'], { type: 'text/plain' }) })];
+    bedrock.canvas.set_finger_drawing(true);
+    await hold(600, 400);
+    for (let i = 0; i < 20 && !JSON.parse(bedrock.canvas.export_json()).texts?.length; i++) await t.frame();
+    const box = JSON.parse(bedrock.canvas.export_json()).texts?.[0];
+    const [ox2, oy2, z2] = bedrock.canvas.camera();
+    const text = box && { text: box.text, centre: [Math.round((box.x + box.w / 2 - ox2) * z2), Math.round((box.y + box.h / 2 - oy2) * z2)] };
+    return { picture, text, strokes: bedrock.canvas.stroke_count() };
+  }, [makePicture, fakeClipboard]);
+  assert.equal(r.picture.reads, 1, 'lifting the held finger asks for the clipboard');
+  assert.equal(r.picture.images, 1);
+  assert.deepEqual(r.picture.centre, [253, 200], 'centred where the finger was');
+  assert.equal(r.picture.selected, 1, 'the pasted picture is selected');
+  assert.equal(r.picture.strokes, 0, 'the held finger left no dot');
+  assert.deepEqual(r.text, { text: 'milk', centre: [603, 400] });
+  assert.equal(r.strokes, 0);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
+test('taps, moving fingers, palms and the pen held still never read the clipboard', async () => {
+  const { page, ctx, errors } = await openApp(env);
+  const r = await page.evaluate(async ([make, fake]) => {
+    const pic = await eval(make)(120, 80, '#1e88e5');
+    eval(fake)(() => [new ClipboardItem({ 'image/png': pic })]);
+    const st = document.getElementById('stage').getBoundingClientRect();
+    const X = st.left + 300, Y = st.top + 300;
+    const reads = {};
+    const check = async (name, fn) => {
+      const before = window.clipboardReads;
+      await fn(performance.now());
+      await t.frame();
+      reads[name] = window.clipboardReads - before;
+    };
+    await check('tap', (t0) => {
+      t.ev('pointerdown', 7, 'touch', X, Y, { time: t0 });
+      t.ev('pointerup', 7, 'touch', X, Y, { time: t0 + 120 });
+    });
+    await check('moved finger', (t0) => {
+      t.ev('pointerdown', 7, 'touch', X, Y, { time: t0 });
+      t.ev('pointermove', 7, 'touch', X + 60, Y, { time: t0 + 300 });
+      t.ev('pointerup', 7, 'touch', X + 60, Y, { time: t0 + 800 });
+    });
+    await check('two fingers', (t0) => {
+      t.ev('pointerdown', 7, 'touch', X, Y, { time: t0 });
+      t.ev('pointerdown', 8, 'touch', X + 100, Y, { time: t0 + 10 });
+      t.ev('pointerup', 8, 'touch', X + 100, Y, { time: t0 + 700 });
+      t.ev('pointerup', 7, 'touch', X, Y, { time: t0 + 800 });
+    });
+    await check('palm while the pen writes', (t0) => {
+      t.ev('pointerdown', 1, 'pen', X - 200, Y, { time: t0 });
+      t.ev('pointerdown', 7, 'touch', X, Y + 100, { time: t0 + 5 });
+      t.ev('pointermove', 1, 'pen', X - 100, Y, { time: t0 + 400 });
+      t.ev('pointerup', 7, 'touch', X, Y + 100, { time: t0 + 800 });
+      t.ev('pointerup', 1, 'pen', X - 100, Y, { time: t0 + 900 });
+    });
+    await check('palm landing as the pen lifts', (t0) => {
+      t.ev('pointerdown', 1, 'pen', X - 200, Y + 50, { time: t0 });
+      t.ev('pointermove', 1, 'pen', X - 100, Y + 50, { time: t0 + 50 });
+      t.ev('pointerup', 1, 'pen', X - 100, Y + 50, { time: t0 + 100 });
+      t.ev('pointerdown', 7, 'touch', X, Y + 100, { time: t0 + 200 });
+      t.ev('pointerup', 7, 'touch', X, Y + 100, { time: t0 + 1000 });
+    });
+    await check('pen held still', (t0) => {
+      t.ev('pointerdown', 1, 'pen', X, Y - 100, { time: t0 });
+      t.ev('pointerup', 1, 'pen', X, Y - 100, { time: t0 + 800 });
+    });
+    await check('mouse held still', (t0) => {
+      t.ev('pointerdown', 2, 'mouse', X, Y - 150, { time: t0 });
+      t.ev('pointerup', 2, 'mouse', X, Y - 150, { time: t0 + 800 });
+    });
+    // Let any word-menu timer run out before looking at the page.
+    await new Promise((res) => setTimeout(res, 700));
+    return { reads, images: JSON.parse(bedrock.canvas.export_json()).images?.length || 0, strokes: bedrock.canvas.stroke_count() };
+  }, [makePicture, fakeClipboard]);
+  for (const [name, n] of Object.entries(r.reads)) assert.equal(n, 0, `${name} read the clipboard`);
+  assert.equal(r.images, 0);
+  assert.equal(r.strokes, 4, 'the pen strokes and the mouse dot are drawn as before');
+  assert.deepEqual(errors, []);
+  await ctx.close();
+});
+
 // Smoothness: a frame while the pen is writing is only the stroke under it.
 // The underlines, the minimap and the selection used to be redrawn on every
 // frame, also when only the live stroke had changed.
