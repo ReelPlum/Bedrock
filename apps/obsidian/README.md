@@ -156,6 +156,8 @@ the page shares Obsidian's origin, the app's `localStorage` keys (all
 | view | `show { strokes }` | the app brings those strokes (each as its whole word) into view and flashes a frame around them; `false` if none is on the page any more |
 | view | `renamed { name }` | the file was renamed or moved (in Obsidian, or by `rename`): the header shows `name`, and the next save stores it as the note's title |
 | view | `inset { bottom }` | the bottom `bottom` CSS px of the frame are hidden (the iPad's keyboard, which covers Obsidian without resizing it; `src/keyboard.js`): the word menu stays above them, and a text box being typed in slides into sight (`apps/web/src/keep-in-view.js`) |
+| view | `settings { ...changed }` | the canvas's settings changed in the plugin's settings tab (`src/canvas-settings.js`), which also saved them in the canvas's stored settings: each is applied as its (hidden) menu control would; `showRecognizer` opens or closes the recogniser view, `mirror` says mirroring was switched on or off |
+| view | `trace` | start recording a pen trace, or stop and save it (the command "Record a pen trace (debug)"); answers `{ recording }` |
 
 Requests carry `seq`; answers carry `reply` (the request's `seq`) and
 `result` or `error`.

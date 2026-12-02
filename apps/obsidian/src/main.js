@@ -17,6 +17,7 @@ import { GRAPH_FILTER, GRAPH_HOW, copyGraphFilter } from './graph.js';
 import { BulkImport, PdfReader } from './bulk-import.js';
 import { mountPdfDrop, summary as importSummary } from './pdf-drop.js';
 import { BulkEdit, menuTitles, mountPaperForm, mountTagForm, notesIn, summary as editSummary } from './bulk-edit.js';
+import { CanvasSettings, READING, SMOOTHING, mountCurveEditor, pressureLabel } from './canvas-settings.js';
 import { DEFAULT_INDEX_FOLDER, Indexer, isIndexPath, noteForIndex, noteOfIndex, strokesForIndexPlace } from './index-note.js';
 
 export const VIEW_TYPE = 'bedrock-note';
@@ -63,6 +64,32 @@ class BulkEditModal extends Modal {
   }
 
   onClose() { this.contentEl?.empty?.(); }
+}
+
+/** Asks before something that needs the person's consent (mirroring notes,
+ *  automatic performance reports): the text, then Cancel or Agree. */
+class AskModal extends Modal {
+  constructor(app, text, answer) {
+    super(app);
+    this.text = text;
+    this.answer = answer;
+    this.agreed = false;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    const [title, ...rest] = this.text.split('\n\n');
+    contentEl.createEl('h2', { text: title });
+    for (const p of rest) contentEl.createEl('p', { text: p });
+    const row = contentEl.createDiv({ cls: 'bedrock-report-row' });
+    row.createEl('button', { text: 'Cancel' }).addEventListener('click', () => this.close());
+    row.createEl('button', { text: 'Agree', cls: 'mod-cta' }).addEventListener('click', () => { this.agreed = true; this.close(); });
+  }
+
+  onClose() {
+    this.contentEl?.empty?.();
+    this.answer(this.agreed);
+  }
 }
 
 class ReportModal extends Modal {
@@ -185,7 +212,13 @@ class BedrockView extends FileView {
       perf: plugin.perf,
       rename: (name) => plugin.renameNote(this.file, name),
       wasm: () => plugin.webApp.wasmModule(),
-      onReady: () => { this.appReady = true; this.showPending(); this.tellInset(this.keyboard?.covered() || 0); },
+      onReady: () => {
+        this.appReady = true;
+        this.showPending();
+        this.tellInset(this.keyboard?.covered() || 0);
+        const extra = plugin.canvasSettings.onOpen();
+        if (extra) this.bridge?.send('settings', extra).catch(() => null);
+      },
     });
     const frame = this.contentEl.createEl('iframe', { cls: 'bedrock-frame', attr: { allow: 'clipboard-read; clipboard-write' } });
     this.frame = frame;
@@ -197,6 +230,12 @@ class BedrockView extends FileView {
     // The page is written into the frame, not loaded from the plugin
     // folder: Obsidian refuses file requests from inside a view.
     frame.srcdoc = plugin.webApp.page('app', { viewOnly: plugin.viewOnly });
+    plugin.openViews.add(this);
+  }
+
+  /** The canvas's settings changed in the settings tab (canvas-settings.js). */
+  tellSettings(patch) {
+    if (this.appReady && this.bridge) this.bridge.send('settings', patch, 2000).catch(() => null);
   }
 
   async onUnloadFile() {
@@ -204,6 +243,7 @@ class BedrockView extends FileView {
     await this.bridge?.send('flush', {}, 3000).catch(() => null);
     // And bring its index note up to date (it waits for writing to pause).
     await this.session?.flushIndex().catch(() => null);
+    this.plugin.openViews.delete(this);
     this.keyboard?.stop();
     this.keyboard = null;
     this.bridge?.close();
@@ -251,6 +291,14 @@ export default class BedrockPlugin extends Plugin {
     const data = (await this.loadData()) || {};
     this.settings = { ...DEFAULT_SETTINGS, ...(data.settings || {}) };
     this.cameras = data.cameras || {};
+    // The canvas's settings, shown in the settings tab instead of the
+    // canvas menu, kept where the canvas keeps them (canvas-settings.js).
+    this.openViews = new Set();
+    this.canvasSettings = new CanvasSettings({
+      send: (patch) => { for (const v of this.openViews) v.tellSettings(patch); },
+      confirm: (text) => this.ask(text),
+      notice: (text) => new Notice(text, 7000),
+    });
     // Links a new note starts with (note path -> { noteLinks }), handed to
     // its canvas once, when it opens (see newNote).
     this.starts = new Map();
@@ -326,6 +374,18 @@ export default class BedrockPlugin extends Plugin {
       },
     });
     this.addCommand({ id: 'report-problem', name: 'Report a problem with Bedrock', callback: () => new ReportModal(this.app, this).open() });
+    // Debug: a pen trace of the open note (the canvas's "Record a pen
+    // trace"), started and stopped here.
+    this.addCommand({
+      id: 'record-pen-trace',
+      name: 'Record a pen trace (debug)',
+      checkCallback: (checking) => {
+        const view = this.activeNoteView();
+        if (!view || this.viewOnly) return false;
+        if (!checking) this.recordTrace(view);
+        return true;
+      },
+    });
     this.addCommand({ id: 'reindex', name: 'Rebuild search index of handwritten notes', callback: () => this.reindex(true) });
     this.addCommand({ id: 'graph-filter', name: 'Copy graph filter that hides .bedrock files and the #bedrock tag', callback: () => this.copyGraphFilter() });
     this.addSettingTab(new BedrockSettings(this.app, this));
@@ -596,6 +656,24 @@ export default class BedrockPlugin extends Plugin {
     }
   }
 
+  /** Asks for consent in a window; resolves true when agreed. */
+  ask(text) {
+    return new Promise((resolve) => new AskModal(this.app, text, resolve).open());
+  }
+
+  /** The Bedrock note being looked at, if it has loaded. */
+  activeNoteView() {
+    const view = this.app.workspace.getActiveViewOfType?.(BedrockView)
+      ?? [...this.openViews].find((v) => v.leaf === this.app.workspace.getMostRecentLeaf?.());
+    return view && this.openViews.has(view) && view.appReady ? view : null;
+  }
+
+  /** Starts a pen trace in `view`, or stops it and saves it. */
+  async recordTrace(view = this.activeNoteView()) {
+    const r = await view?.bridge?.send('trace', {}, 10000).catch(() => null);
+    return r?.recording ?? null;
+  }
+
   async persist() {
     await this.saveData({ settings: this.settings, cameras: this.cameras });
   }
@@ -777,6 +855,96 @@ class BedrockSettings extends PluginSettingTab {
         p.settings.newNotePaper = PAPERS[v] ? v : 'grid';
         await p.persist();
       }));
+    this.canvasSettings(containerEl);
+  }
+
+  /** The canvas's settings (moved here from the canvas menu; see
+   *  canvas-settings.js): saved on this device, for every vault, and sent
+   *  to the open notes at once. A computer opens notes view only, so it
+   *  only has what a view-only note uses. */
+  canvasSettings(el) {
+    const p = this.plugin;
+    const cs = p.canvasSettings;
+    const s = cs.get();
+    const toggle = (name, desc, key) => new Setting(el).setName(name).setDesc(desc)
+      .addToggle((t) => t.setValue(s[key]).onChange((v) => { cs.set({ [key]: v }); }));
+
+    new Setting(el).setName('Writing').setDesc('Kept on this device, for every note on it.').setHeading();
+    const pressure = new Setting(el)
+      .setName('Pen pressure')
+      .setDesc(`How hard to press for a full line, from firm to soft. Now: ${pressureLabel(s)}.`)
+      .addSlider((sl) => sl.setLimits(-100, 100, 5).setValue(s.pressure).setDynamicTooltip?.().onChange((v) => {
+        cs.setPressure(v);
+        pressure.setDesc(`How hard to press for a full line, from firm to soft. Now: ${pressureLabel(cs.get())}.`);
+        this.curve?.draw(cs.curvePoints());
+      }));
+    const curve = new Setting(el)
+      .setName('Pressure curve')
+      .setDesc('How hard you press (across) against how the line responds (up). Drag the points, tap to add one, double-tap one to remove it. Moving the pen pressure slider starts it again.')
+      .addButton((b) => b.setButtonText('Reset curve').onClick(() => {
+        cs.resetCurve();
+        this.display();
+      }));
+    this.curve = curve.controlEl
+      ? mountCurveEditor(curve.controlEl, {
+        points: () => cs.curvePoints(),
+        change: (pts, done) => {
+          cs.setCurve(pts);
+          if (done) pressure.setDesc(`How hard to press for a full line, from firm to soft. Now: ${pressureLabel(cs.get())}.`);
+        },
+      })
+      : null;
+    new Setting(el)
+      .setName('Steady hand')
+      .setDesc('Smooths every pen, for shaky hands: from off to smoothest.')
+      .addSlider((sl) => sl.setLimits(0, 100, 5).setValue(s.smoothing).setDynamicTooltip?.().onChange((v) => { cs.set({ smoothing: v }); }));
+    new Setting(el)
+      .setName('Line smoothing')
+      .setDesc('How pen lines are smoothed.')
+      .addDropdown((d) => d.addOptions(SMOOTHING).setValue(s.smoother).onChange((v) => { cs.set({ smoother: v }); }));
+    toggle('Draw with finger', 'A finger draws, as the Pencil does.', 'fingerDraw');
+    toggle('Scribble over ink to erase it', 'Scribbling over ink erases it.', 'scribbleErase');
+    toggle('Show the tool under a hovering Pencil', 'Where the Pencil can hover, the tool it would draw with is shown under it.', 'hoverPreview');
+    toggle('Show minimap', 'A small map of the whole note in a corner of the canvas.', 'showMinimap');
+
+    new Setting(el).setName('Handwriting').setHeading();
+    toggle('Recognise handwriting', 'Read the handwriting on this device, so it can be searched and linked.', 'recognize');
+    new Setting(el)
+      .setName('Reading')
+      .setDesc('How handwriting is read.')
+      .addDropdown((d) => d.addOptions(READING).setValue(s.recognizeMode).onChange((v) => { cs.set({ recognizeMode: v }); }));
+    toggle('Check spelling', 'Check what is read against the dictionary.', 'spelling');
+    const locked = cs.mirrorLocked();
+    new Setting(el)
+      .setName('Mirror the handwriting of my notes, to improve recognition')
+      .setDesc(locked
+        ? 'Part of using Bedrock while it is invite-only. "Stop saving" on the Train page stops it.'
+        : 'Keeps a copy of the handwriting in your notes in Bedrock\'s private training backend. Asks first.')
+      .addToggle((t) => {
+        t.setValue(cs.mirroring()).setDisabled?.(locked).onChange(async (v) => {
+          const on = await cs.setMirroring(v);
+          if (on !== v) t.setValue(on);
+        });
+      });
+
+    new Setting(el).setName('Debug').setHeading();
+    toggle('Show latency', "The pen's latency, shown over the canvas.", 'showLatency');
+    new Setting(el)
+      .setName('Show and correct what the recogniser reads')
+      .setDesc('A panel over the canvas with every word as it was read, to check and correct. Shown in the open notes and the notes opened after, until Obsidian closes.')
+      .addToggle((t) => t.setValue(cs.showRecognizer).onChange((v) => cs.setShowRecognizer(v)));
+    new Setting(el)
+      .setName('Send performance reports automatically')
+      .setDesc('When Bedrock is slow, a short report of what was slow goes to the Bedrock team by itself, at most 3 a day. No notes, no words, nothing about you. Asks first.')
+      .addToggle((t) => {
+        t.setValue(cs.autoPerf()).onChange(async (v) => {
+          const on = await cs.setAutoPerf(v);
+          if (on !== v) t.setValue(on);
+        });
+      });
+    new Setting(el)
+      .setName('Record a pen trace')
+      .setDesc('Records what the pen does in the open note, saved as a file that reproduces a problem with the ink. Run the command "Record a pen trace (debug)" in a note to start, and again to stop and save it.');
   }
 
   /** The settings were closed: the import goes on, without this page. */

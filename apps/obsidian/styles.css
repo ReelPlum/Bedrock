@@ -53,3 +53,10 @@
 .bedrock-bulk-papers { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 8px; }
 .bedrock-bulk-paper { height: 48px; }
 .bedrock-bulk-buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+
+/* The pressure curve in the settings (canvas-settings.js), as in the canvas menu. */
+.bedrock-curve { width: 160px; height: 160px; touch-action: none; border-radius: 8px; border: 1px solid var(--background-modifier-border); overflow: visible; }
+.bedrock-curve .grid { stroke: var(--background-modifier-border); stroke-width: 0.4; fill: none; }
+.bedrock-curve .diag { stroke: var(--text-faint); stroke-width: 0.5; stroke-dasharray: 2 2; fill: none; }
+.bedrock-curve .line { stroke: var(--interactive-accent); stroke-width: 1.6; fill: none; }
+.bedrock-curve circle { fill: var(--background-primary); stroke: var(--interactive-accent); stroke-width: 1.4; cursor: grab; }
